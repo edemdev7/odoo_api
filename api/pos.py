@@ -9041,6 +9041,22 @@ async def add_payment_to_order(
     **Requires:** Authentification JWT avec scope 'pos'
     """
     try:
+        # Trace de ce qui est reçu, avant tout contrôle. Un encaissement
+        # refusé ne laissait aucune trace de son contenu : impossible de dire
+        # à l'appelant ce qui manquait dans sa requête, ni de vérifier ce
+        # qu'il affirme avoir envoyé.
+        #
+        # L'identité du client n'est pas recopiée ici — seulement sa présence.
+        # Un journal n'a pas à conserver le nom, le téléphone et l'IFU des
+        # clients à chaque vente.
+        logger.info(
+            f"📥 Encaissement reçu — commande {order_id}, PDV {pos_id} : "
+            + "; ".join(f"méthode={p.payment_method_id} montant={p.amount}"
+                        for p in request.payments)
+            + f" | partner_id={getattr(request, 'partner_id', None) or '—'}"
+            + f" | customer={'fourni' if getattr(request, 'customer', None) else '—'}"
+        )
+
         client = get_odoo_client(current_user)
 
         # Vérifier que la commande existe
