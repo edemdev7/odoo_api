@@ -27,10 +27,10 @@ ACTIVE_SESSIONS = {}
 # DB1: Base Test JNP Directe (Transferts internes)
 ODOO_DB1_CONFIG = {
     "name": "jnp_directe",
-    "url": os.getenv("ODOO_DB1_URL", "https://holdingithiel-dagbehami-statging-012026-40829916.dev.odoo.com/"),
-    "db": os.getenv("ODOO_DB1_NAME", "holdingithiel-dagbehami-statging-012026-40829916"),
+    "url": os.getenv("ODOO_DB1_URL", "https://holdingithiel-dagbehami-statging-012026-42875827.dev.odoo.com/"),
+    "db": os.getenv("ODOO_DB1_NAME", "holdingithiel-dagbehami-statging-012026-42875827"),
     "username": os.getenv("ODOO_DB1_USERNAME", "api@jnpgroupe.com"),
-    "api_key": os.getenv("ODOO_DB1_API_KEY", "c7d95a9f1bbf62fd67917715a269dfa518f10e69"),
+    "api_key": os.getenv("ODOO_DB1_API_KEY", "f2a4eca71f2f6dcecee83d0f78edde02cb28b2be"),
     "transfer_type": "internal",  # Transferts internes
     "transfer_type_code": "internal"
 }

@@ -9130,7 +9130,12 @@ async def add_payment_to_order(
 
         if not deja_soldee:
             _refuser_melange_prepaye(client, order_id, existing_payments, request.payments)
-            _exiger_client_identifie(client, order_id, request.payments, client_nomme)
+            # Peut rattacher le client comptant en repli : on reprend la
+            # valeur, sinon la réponse annoncerait un partner_id vide alors
+            # que la commande en porte un.
+            client_nomme = _exiger_client_identifie(
+                client, order_id, request.payments, client_nomme
+            ) or client_nomme
 
         # Créer chaque paiement dans Odoo
         payments_added = []
@@ -9686,23 +9691,30 @@ def _facturer_apres_vente(client, order_id: int) -> dict:
 
 def _exiger_client_identifie(client, order_id: int, demandes: list, client_nomme):
     """
-    Refuse un règlement par un moyen qui exige un client, sans client.
+    Traite le cas d'un règlement sans client, sur un moyen qui en exige un.
 
-    Odoo porte déjà cette règle, via l'option « Identifier le client »
-    (`split_transactions`) du moyen de paiement. Elle a du sens : un
-    règlement par carte JNP PASS ou par TV solde une avance au crédit du
-    compte 419101, et une avance appartient à quelqu'un — on ne peut pas
-    la consommer sans savoir de qui.
+    Odoo porte cette règle via l'option « Identifier le client »
+    (`split_transactions`), activée sur JNP PASS et sur TV. Elle a du sens :
+    ces règlements soldent une avance au crédit du compte 419101, et une
+    avance appartient à quelqu'un.
 
-    Mais Odoo ne la vérifie qu'à la **clôture de session**. Le 25 novembre
-    2026, la caisse de JO19 est restée bloquée en fin de journée à cause
-    d'une vente encaissée le matin : « la commande JO019/0046 ne contient
-    pas de client ». Le pompiste était parti, le client aussi, et il a
-    fallu rattacher un partenaire à la main.
+    **Deux comportements, et le défaut a changé.** Ce contrôle a d'abord
+    refusé l'encaissement en 409, pour éviter d'imputer l'avance au compte
+    collectif. L'effet observé en décembre 2026 a été pire que le mal : la
+    carte du client est débitée chez OPEN SI *avant* que l'appel n'arrive
+    ici, donc un refus laissait un client débité sans vente enregistrée,
+    et la commande restée en brouillon était annulée à la clôture.
 
-    On applique donc la même règle à l'encaissement, pendant que le client
-    est encore au comptoir. L'identité se transmet par le bloc `customer`
-    de la requête de paiement.
+    Une vente est un fait ; l'imputation de son avance est une donnée que
+    la comptabilité peut corriger. Par défaut, on enregistre donc la vente
+    en la rattachant au client comptant, et on le signale bruyamment —
+    dans les logs et dans la réponse, pour que l'appelant corrige son envoi.
+
+    `POS_CUSTOMER_REQUIRED_MODE=bloquant` rétablit le refus, pour un
+    exploitant qui préfère perdre la vente plutôt que son imputation.
+
+    Retourne l'identifiant du client finalement porté sur la commande, ou
+    None s'il n'y avait rien à faire.
     """
     ids = [p.payment_method_id for p in (demandes or [])]
     if not ids:
@@ -9735,24 +9747,55 @@ def _exiger_client_identifie(client, order_id: int, demandes: list, client_nomme
     libelles = ', '.join(m['name'] for m in exigeants)
 
     if not partenaire_id:
-        logger.warning(
-            f"🚫 Commande {order_id} : règlement par « {libelles} » refusé — "
-            f"aucun client identifié"
+        message = (
+            f"Le moyen de paiement « {libelles} » exige un client identifié : "
+            f"il solde une avance, qui appartient à quelqu'un. Transmettez "
+            f"« partner_id » — l'identifiant Odoo du porteur, celui-là même "
+            f"qui a servi à recharger sa carte."
         )
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error": "customer_required",
-                "message": (
-                    f"Le moyen de paiement « {libelles} » exige un client "
-                    f"identifié : il solde une avance, qui appartient à "
-                    f"quelqu'un. Transmettez l'identité du porteur dans le "
-                    f"bloc « customer » de cette requête."
-                ),
-                "order_id": order_id,
-                "payment_methods": [m['name'] for m in exigeants],
-            }
+
+        if os.getenv("POS_CUSTOMER_REQUIRED_MODE", "repli").strip() == "bloquant":
+            logger.warning(
+                f"🚫 Commande {order_id} : règlement par « {libelles} » refusé — "
+                f"aucun client identifié"
+            )
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "customer_required",
+                    "message": message,
+                    "order_id": order_id,
+                    "payment_methods": [m['name'] for m in exigeants],
+                }
+            )
+
+        comptant = _partenaire_comptant(client)
+        if not comptant:
+            logger.error(
+                f"Commande {order_id} : « {libelles} » sans client, et aucun "
+                f"client comptant configuré — encaissement refusé"
+            )
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "customer_required",
+                    "message": message + " Aucun client comptant n'est "
+                                         "configuré pour servir de repli.",
+                    "order_id": order_id,
+                    "payment_methods": [m['name'] for m in exigeants],
+                }
+            )
+
+        client.execute_kw('pos.order', 'write', [[order_id], {'partner_id': comptant}])
+        logger.error(
+            f"⚠️ Commande {order_id} réglée par « {libelles} » SANS client "
+            f"identifié — rattachée au client comptant {comptant} pour que la "
+            f"vente existe. L'avance du compte 419101 est imputée au compte "
+            f"collectif au lieu du porteur : à corriger par la comptabilité, "
+            f"et à corriger surtout chez l'appelant, qui doit transmettre "
+            f"« partner_id »."
         )
+        return comptant
 
     # Un client générique satisfait Odoo mais pas la comptabilité : l'avance
     # serait prélevée sur un compte collectif au lieu du porteur de la carte.
@@ -9762,6 +9805,7 @@ def _exiger_client_identifie(client, order_id: int, demandes: list, client_nomme
             f"comptant : l'avance du compte 419101 sera imputée au compte "
             f"collectif et non au porteur réel."
         )
+    return partenaire_id
 
 
 def _est_prepaye(libelle: str) -> bool:
